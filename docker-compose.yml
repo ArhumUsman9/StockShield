@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: stockshield-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-stockshield}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stockshield_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-stockshield}
+    ports:
+      - "5432:5432"
+    volumes:
+      - stockshield_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-stockshield} -d ${POSTGRES_DB:-stockshield}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stockshield-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-stockshield}:${POSTGRES_PASSWORD:-stockshield_local_dev}@postgres:5432/${POSTGRES_DB:-stockshield}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-local-dev-change-before-production-secret-key}
+      AUTH_MODE: ${AUTH_MODE:-hybrid}
+      CORS_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+    ports:
+      - "8000:8000"
+
+  frontend:
+    image: node:20-alpine
+    container_name: stockshield-frontend
+    working_dir: /app
+    restart: unless-stopped
+    depends_on:
+      - backend
+    volumes:
+      - .:/app
+      - /app/node_modules
+    environment:
+      NODE_ENV: development
+      BACKEND_API_URL: http://backend:8000
+      APP_URL: http://localhost:3000
+    ports:
+      - "3000:3000"
+    command: sh -c "npm ci && npm run build && npm run start"
+
+volumes:
+  stockshield_pgdata:

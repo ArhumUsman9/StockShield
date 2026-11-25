@@ -1,0 +1,6 @@
+{
+  "name": "StockShield",
+  "description": "Enterprise Inventory Management, Expiry Monitoring & Stock Loss Detection System",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

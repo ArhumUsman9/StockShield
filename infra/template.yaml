@@ -1,0 +1,463 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  StockShield — AWS Free-Tier-Aligned Serverless Inventory & Loss Detection Stack.
+  Strictly avoids NAT Gateways, RDS Proxy, Load Balancers, EC2 instances, and
+  multi-region replication to stay within AWS Free Tier & low-cost bounds.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+  AlertEmail:
+    Type: String
+    Description: Email address subscribed to AWS Budgets and SNS operational alerts.
+  FrontendOrigin:
+    Type: String
+    Default: https://main.example.amplifyapp.com
+    Description: Allowed CORS origin for the AWS Amplify / Next.js frontend.
+  MonthlyBudgetLimitUSD:
+    Type: Number
+    Default: 5
+    MinValue: 1
+    Description: Monthly AWS cost threshold in USD before triggering a budget alert.
+  DbName:
+    Type: String
+    Default: stockshield
+  DbUsername:
+    Type: String
+    Default: stockshield_admin
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 29
+    MemorySize: 512
+    Architectures:
+      - arm64
+    Tracing: PassThrough
+
+Resources:
+  # ==========================================================================
+  # Private Network for RDS & Lambda (No NAT Gateway, No Paid Interface Endpoints)
+  # ==========================================================================
+  AppVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub stockshield-${EnvironmentName}-vpc
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref AppVpc
+      CidrBlock: 10.40.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub stockshield-${EnvironmentName}-private-a
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref AppVpc
+      CidrBlock: 10.40.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub stockshield-${EnvironmentName}-private-b
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref AppVpc
+
+  PrivateSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  # S3 Gateway Endpoint is Always Free ($0/hr) and lets VPC Lambdas upload reports privately
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref AppVpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for StockShield Lambda functions
+      VpcId: !Ref AppVpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: 10.40.0.0/16
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+
+  RdsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Private PostgreSQL access from Lambda security group only
+      VpcId: !Ref AppVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  # ==========================================================================
+  # Secrets Manager + Private Amazon RDS for PostgreSQL (Free-Tier db.t4g.micro)
+  # ==========================================================================
+  DatabaseCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub stockshield/${EnvironmentName}/db-credentials
+      Description: PostgreSQL master credentials for StockShield RDS
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DbUsername}"}'
+        GenerateStringKey: password
+        PasswordLength: 28
+        ExcludePunctuation: true
+
+  JwtSigningSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub stockshield/${EnvironmentName}/jwt-secret
+      Description: HS256 signing secret for StockShield session tokens
+      GenerateSecretString:
+        SecretStringTemplate: '{}'
+        GenerateStringKey: jwt_secret
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for StockShield PostgreSQL
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+
+  StockShieldDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub stockshield-${EnvironmentName}-pg
+      Engine: postgres
+      EngineVersion: '16.4'
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: 20
+      MaxAllocatedStorage: 20
+      StorageType: gp2
+      StorageEncrypted: true
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbUsername
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabaseCredentialsSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref RdsSecurityGroup
+      BackupRetentionPeriod: 1
+      EnablePerformanceInsights: false
+      DeleteAutomatedBackups: true
+
+  # ==========================================================================
+  # Amazon Cognito (User Pool + App Client)
+  # ==========================================================================
+  StockShieldUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub stockshield-${EnvironmentName}-users
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  StockShieldUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub stockshield-${EnvironmentName}-web-client
+      UserPoolId: !Ref StockShieldUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+
+  # ==========================================================================
+  # Private S3 Reports Bucket (CSV & PDF Reports)
+  # ==========================================================================
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub stockshield-${EnvironmentName}-reports-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldReportsAfter90Days
+            Status: Enabled
+            ExpirationInDays: 90
+
+  # ==========================================================================
+  # Amazon SNS & Amazon SQS (+ DLQ)
+  # ==========================================================================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub stockshield-${EnvironmentName}-alerts
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  BackgroundJobsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub stockshield-${EnvironmentName}-jobs-dlq
+      MessageRetentionPeriod: 604800
+
+  BackgroundJobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub stockshield-${EnvironmentName}-jobs
+      VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt BackgroundJobsDLQ.Arn
+        maxReceiveCount: 3
+
+  # ==========================================================================
+  # HTTP API Gateway & Least-Privilege Lambda Functions
+  # ==========================================================================
+  StockShieldHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+
+  ApiFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/stockshield-${EnvironmentName}-api
+      RetentionInDays: 14
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ApiFunctionLogGroup
+    Properties:
+      FunctionName: !Sub stockshield-${EnvironmentName}-api
+      CodeUri: ../backend
+      Handler: app.main.handler
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref EnvironmentName
+          AUTH_MODE: hybrid
+          DATABASE_URL: !Sub
+            - postgresql+psycopg://${DbUsername}:${DbPass}@${DbHost}:5432/${DbName}
+            - DbPass: !Sub '{{resolve:secretsmanager:${DatabaseCredentialsSecret}:SecretString:password}}'
+              DbHost: !GetAtt StockShieldDatabase.Endpoint.Address
+          JWT_SECRET_KEY: !Sub '{{resolve:secretsmanager:${JwtSigningSecret}:SecretString:jwt_secret}}'
+          CORS_ORIGINS: !Ref FrontendOrigin
+          COGNITO_REGION: !Ref AWS::Region
+          COGNITO_USER_POOL_ID: !Ref StockShieldUserPool
+          COGNITO_APP_CLIENT_ID: !Ref StockShieldUserPoolClient
+          S3_REPORTS_BUCKET: !Ref ReportsBucket
+          SNS_ALERTS_TOPIC_ARN: !Ref AlertsTopic
+          SQS_JOBS_QUEUE_URL: !Ref BackgroundJobsQueue
+          DB_SECRET_ARN: !Ref DatabaseCredentialsSecret
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub ${ReportsBucket.Arn}/*
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt BackgroundJobsQueue.Arn
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref StockShieldHttpApi
+            Path: /{proxy+}
+            Method: ANY
+
+  ExpiryWorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/stockshield-${EnvironmentName}-expiry-worker
+      RetentionInDays: 14
+
+  ExpiryWorkerFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: ExpiryWorkerLogGroup
+    Properties:
+      FunctionName: !Sub stockshield-${EnvironmentName}-expiry-worker
+      CodeUri: ../backend
+      Handler: jobs.expiry_worker.lambda_handler
+      Timeout: 60
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
+      Environment:
+        Variables:
+          ENVIRONMENT: !Ref EnvironmentName
+          DATABASE_URL: !Sub
+            - postgresql+psycopg://${DbUsername}:${DbPass}@${DbHost}:5432/${DbName}
+            - DbPass: !Sub '{{resolve:secretsmanager:${DatabaseCredentialsSecret}:SecretString:password}}'
+              DbHost: !GetAtt StockShieldDatabase.Endpoint.Address
+          JWT_SECRET_KEY: !Sub '{{resolve:secretsmanager:${JwtSigningSecret}:SecretString:jwt_secret}}'
+          SNS_ALERTS_TOPIC_ARN: !Ref AlertsTopic
+      Policies:
+        - AWSLambdaVPCAccessExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+      Events:
+        DailyExpirySchedule:
+          Type: Schedule
+          Properties:
+            Schedule: cron(0 6 * * ? *)
+            Name: !Sub stockshield-${EnvironmentName}-daily-expiry-scan
+            Description: Runs StockShield automated expiry scan daily at 06:00 UTC
+            Enabled: true
+
+  # ==========================================================================
+  # CloudWatch Error Alarm & AWS Budgets Spending Alert
+  # ==========================================================================
+  ApiErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub stockshield-${EnvironmentName}-api-5xx-errors
+      AlarmDescription: Alerts when StockShield API Lambda throws runtime errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ApiFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  StockShieldMonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub stockshield-${EnvironmentName}-monthly-budget
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetLimitUSD
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref AlertEmail
+
+Outputs:
+  ApiGatewayUrl:
+    Description: Base URL for API Gateway HTTP API (configure BACKEND_API_URL in AWS Amplify)
+    Value: !Sub https://${StockShieldHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  CognitoUserPoolId:
+    Value: !Ref StockShieldUserPool
+  CognitoAppClientId:
+    Value: !Ref StockShieldUserPoolClient
+  ReportsBucketName:
+    Value: !Ref ReportsBucket
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  JobsQueueUrl:
+    Value: !Ref BackgroundJobsQueue
