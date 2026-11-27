@@ -1,9 +1,10 @@
 import hashlib
 import logging
 import secrets
-from datetime import timedelta
+import time
+from datetime import timedelta, timezone
 from typing import Any, Optional
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import bcrypt
 import httpx
@@ -12,12 +13,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config.settings import get_settings
-from app.models.entities import Organization, PasswordResetToken, User, UserRole
+from app.models.entities import Organization, PasswordResetToken, User
 from app.utils.time import utc_now
 
 logger = logging.getLogger("stockshield.auth")
 
-_COGNITO_JWKS_CACHE: dict[str, Any] = {"issuer": "", "keys": None}
+_COGNITO_JWKS_CACHE: dict[str, Any] = {"issuer": "", "keys": None, "fetched_at": 0.0}
+_JWKS_TTL_SECONDS = 3600.0
 
 
 def hash_password(password: str) -> str:
@@ -39,16 +41,30 @@ def create_access_token(user: User) -> str:
         "sub": str(user.id),
         "org_id": str(user.organization_id),
         "role": user.role.value,
-        "email": user.email,
+        "ver": int(user.token_version or 1),
+        "jti": str(uuid4()),
+        "iss": settings.jwt_issuer,
+        "aud": settings.jwt_audience,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=settings.jwt_access_expire_minutes)).timestamp()),
     }
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
-def _fetch_cognito_jwks(region: str, user_pool_id: str) -> Optional[dict[str, Any]]:
+def _fetch_cognito_jwks(
+    region: str,
+    user_pool_id: str,
+    *,
+    force_refresh: bool = False,
+) -> Optional[dict[str, Any]]:
     issuer = f"https://cognito-idp.{region}.amazonaws.com/{user_pool_id}"
-    if _COGNITO_JWKS_CACHE["issuer"] == issuer and _COGNITO_JWKS_CACHE["keys"]:
+    age = time.monotonic() - float(_COGNITO_JWKS_CACHE.get("fetched_at", 0.0))
+    if (
+        not force_refresh
+        and _COGNITO_JWKS_CACHE["issuer"] == issuer
+        and _COGNITO_JWKS_CACHE["keys"]
+        and age < _JWKS_TTL_SECONDS
+    ):
         return _COGNITO_JWKS_CACHE["keys"]
     try:
         resp = httpx.get(f"{issuer}/.well-known/jwks.json", timeout=5.0)
@@ -56,6 +72,7 @@ def _fetch_cognito_jwks(region: str, user_pool_id: str) -> Optional[dict[str, An
         jwks = resp.json()
         _COGNITO_JWKS_CACHE["issuer"] = issuer
         _COGNITO_JWKS_CACHE["keys"] = jwks
+        _COGNITO_JWKS_CACHE["fetched_at"] = time.monotonic()
         return jwks
     except Exception as exc:
         logger.warning("Failed to fetch Cognito JWKS: %s", exc)
@@ -71,19 +88,29 @@ def decode_and_resolve_user(db: Session, token: str) -> Optional[User]:
                 token,
                 settings.jwt_secret_key,
                 algorithms=[settings.jwt_algorithm],
+                issuer=settings.jwt_issuer,
+                audience=settings.jwt_audience,
+                options={"require_exp": True, "require_iat": True, "require_sub": True},
             )
             user_id = payload.get("sub")
-            if user_id:
+            token_ver = payload.get("ver")
+            if user_id and token_ver is not None:
                 user = db.get(User, UUID(str(user_id)))
-                if user:
+                if user and int(user.token_version or 1) == int(token_ver):
                     return user
-        except (JWTError, ValueError):
+        except (JWTError, ValueError, TypeError):
             pass
 
     if settings.auth_mode in ("cognito", "hybrid") and settings.cognito_user_pool_id:
         jwks = _fetch_cognito_jwks(settings.cognito_region, settings.cognito_user_pool_id)
         if jwks:
             try:
+                header = jwt.get_unverified_header(token)
+                kid = header.get("kid")
+                if kid and not any(k.get("kid") == kid for k in jwks.get("keys", [])):
+                    jwks = _fetch_cognito_jwks(
+                        settings.cognito_region, settings.cognito_user_pool_id, force_refresh=True
+                    )
                 issuer = f"https://cognito-idp.{settings.cognito_region}.amazonaws.com/{settings.cognito_user_pool_id}"
                 claims = jwt.decode(
                     token,
@@ -91,8 +118,10 @@ def decode_and_resolve_user(db: Session, token: str) -> Optional[User]:
                     algorithms=["RS256"],
                     audience=settings.cognito_app_client_id or None,
                     issuer=issuer,
-                    options={"verify_aud": bool(settings.cognito_app_client_id)},
+                    options={"verify_aud": bool(settings.cognito_app_client_id), "require_exp": True},
                 )
+                if claims.get("token_use") not in ("access", "id"):
+                    return None
                 sub = claims.get("sub")
                 email = (claims.get("email") or "").strip().lower()
                 if sub:
@@ -151,13 +180,15 @@ def verify_and_consume_password_reset(
     now = utc_now()
     expires = token_row.expires_at
     if expires.tzinfo is None:
-        from datetime import timezone
         expires = expires.replace(tzinfo=timezone.utc)
     if expires < now:
         return None
 
     token_row.used_at = now
     user.password_hash = hash_password(new_password)
+    user.token_version = int(user.token_version or 1) + 1
+    user.failed_login_attempts = 0
+    user.locked_until = None
     db.flush()
     return user
 

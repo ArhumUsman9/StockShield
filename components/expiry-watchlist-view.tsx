@@ -102,15 +102,17 @@ export function ExpiryWatchlistView({
           <span className="text-[12px] font-medium text-[#64748B] tabular-nums">
             {watchedBatches.length} batches in FEFO queue
           </span>
-          <button
-            type="button"
-            disabled={scanning}
-            onClick={handleScan}
-            className="inline-flex h-[36px] items-center gap-1.5 rounded-[6px] bg-[#101828] px-3.5 text-[12px] font-semibold text-white hover:bg-[#1E293B] disabled:opacity-60 whitespace-nowrap"
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} aria-hidden="true" />
-            <span>{scanning ? 'Scanning...' : 'Run Expiry Scan'}</span>
-          </button>
+          {canMutate && (
+            <button
+              type="button"
+              disabled={scanning}
+              onClick={handleScan}
+              className="inline-flex h-[36px] items-center gap-1.5 rounded-[6px] bg-[#101828] px-3.5 text-[12px] font-semibold text-white hover:bg-[#1E293B] disabled:opacity-60 whitespace-nowrap"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', scanning && 'animate-spin')} aria-hidden="true" />
+              <span>{scanning ? 'Scanning...' : 'Run Expiry Scan'}</span>
+            </button>
+          )}
         </div>
       </div>
 

@@ -242,6 +242,32 @@ Resources:
             Status: Enabled
             ExpirationInDays: 90
 
+  ReportsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReportsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ReportsBucket.Arn
+              - !Sub '${ReportsBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': false
+          - Sid: DenyUnencryptedUploads
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:PutObject'
+            Resource: !Sub '${ReportsBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                's3:x-amz-server-side-encryption': AES256
+
   # ==========================================================================
   # Amazon SNS & Amazon SQS (+ DLQ)
   # ==========================================================================
@@ -249,6 +275,24 @@ Resources:
     Type: AWS::SNS::Topic
     Properties:
       TopicName: !Sub stockshield-${EnvironmentName}-alerts
+      KmsMasterKeyId: alias/aws/sns
+
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnforceTLSForSNS
+            Effect: Deny
+            Principal: '*'
+            Action: 'sns:Publish'
+            Resource: !Ref AlertsTopic
+            Condition:
+              Bool:
+                'aws:SecureTransport': false
 
   AlertsEmailSubscription:
     Type: AWS::SNS::Subscription
@@ -262,23 +306,40 @@ Resources:
     Properties:
       QueueName: !Sub stockshield-${EnvironmentName}-jobs-dlq
       MessageRetentionPeriod: 604800
+      SqsManagedSseEnabled: true
 
   BackgroundJobsQueue:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: !Sub stockshield-${EnvironmentName}-jobs
       VisibilityTimeout: 60
+      SqsManagedSseEnabled: true
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt BackgroundJobsDLQ.Arn
         maxReceiveCount: 3
 
   # ==========================================================================
-  # HTTP API Gateway & Least-Privilege Lambda Functions
+  # HTTP API Gateway (Edge Throttling + Access Logs) & Least-Privilege Lambdas
+  # Note: AWS WAFv2, GuardDuty, and Security Hub carry monthly/per-event fees
+  # outside Free Tier and are documented in docs/security/aws-security.md for
+  # optional opt-in rather than enabled by default.
   # ==========================================================================
+  HttpApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/apigateway/stockshield-${EnvironmentName}-http
+      RetentionInDays: 14
+
   StockShieldHttpApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       StageName: $default
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      AccessLogSettings:
+        DestinationArn: !GetAtt HttpApiAccessLogGroup.Arn
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength","integrationError":"$context.integrationErrorMessage"}'
       CorsConfiguration:
         AllowOrigins:
           - !Ref FrontendOrigin
@@ -291,6 +352,8 @@ Resources:
         AllowHeaders:
           - Authorization
           - Content-Type
+          - Idempotency-Key
+          - X-Request-ID
 
   ApiFunctionLogGroup:
     Type: AWS::Logs::LogGroup
@@ -316,10 +379,14 @@ Resources:
           ENVIRONMENT: !Ref EnvironmentName
           AUTH_MODE: hybrid
           DATABASE_URL: !Sub
-            - postgresql+psycopg://${DbUsername}:${DbPass}@${DbHost}:5432/${DbName}
+            - postgresql+psycopg://${DbUsername}:${DbPass}@${DbHost}:5432/${DbName}?sslmode=require
             - DbPass: !Sub '{{resolve:secretsmanager:${DatabaseCredentialsSecret}:SecretString:password}}'
               DbHost: !GetAtt StockShieldDatabase.Endpoint.Address
           JWT_SECRET_KEY: !Sub '{{resolve:secretsmanager:${JwtSigningSecret}:SecretString:jwt_secret}}'
+          JWT_ISSUER: stockshield-api
+          JWT_AUDIENCE: stockshield-web
+          MAX_REQUEST_BODY_BYTES: '1048576'
+          RATE_LIMIT_ENABLED: 'true'
           CORS_ORIGINS: !Ref FrontendOrigin
           COGNITO_REGION: !Ref AWS::Region
           COGNITO_USER_POOL_ID: !Ref StockShieldUserPool
@@ -376,7 +443,7 @@ Resources:
         Variables:
           ENVIRONMENT: !Ref EnvironmentName
           DATABASE_URL: !Sub
-            - postgresql+psycopg://${DbUsername}:${DbPass}@${DbHost}:5432/${DbName}
+            - postgresql+psycopg://${DbUsername}:${DbPass}@${DbHost}:5432/${DbName}?sslmode=require
             - DbPass: !Sub '{{resolve:secretsmanager:${DatabaseCredentialsSecret}:SecretString:password}}'
               DbHost: !GetAtt StockShieldDatabase.Endpoint.Address
           JWT_SECRET_KEY: !Sub '{{resolve:secretsmanager:${JwtSigningSecret}:SecretString:jwt_secret}}'
@@ -398,8 +465,60 @@ Resources:
             Enabled: true
 
   # ==========================================================================
-  # CloudWatch Error Alarm & AWS Budgets Spending Alert
+  # CloudWatch Security Metric Filters, Alarms & AWS Budgets Spending Alert
   # ==========================================================================
+  SecurityAnomalyMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiFunctionLogGroup
+      FilterPattern: '{ ($.event = "auth.account_locked") || ($.event = "auth.invalid_token") || ($.event = "rate_limit.exceeded") || ($.event = "rbac.*") }'
+      MetricTransformations:
+        - MetricValue: '1'
+          MetricNamespace: StockShield/Security
+          MetricName: SecurityAnomalyEvents
+
+  SecurityAnomalyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub stockshield-${EnvironmentName}-security-anomalies
+      AlarmDescription: Alerts on spikes in failed auth, account lockouts, RBAC denials, or rate limit triggers
+      Namespace: StockShield/Security
+      MetricName: SecurityAnomalyEvents
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 15
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  SuspiciousStockMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiFunctionLogGroup
+      FilterPattern: '{ $.event = "stock.suspicious_movement" }'
+      MetricTransformations:
+        - MetricValue: '1'
+          MetricNamespace: StockShield/Security
+          MetricName: SuspiciousStockMovements
+
+  SuspiciousStockAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub stockshield-${EnvironmentName}-suspicious-stock-movements
+      AlarmDescription: Alerts when high-risk stock mutations are recorded
+      Namespace: StockShield/Security
+      MetricName: SuspiciousStockMovements
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertsTopic
+
   ApiErrorAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:

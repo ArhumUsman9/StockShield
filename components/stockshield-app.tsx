@@ -1,8 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Loader2, Search } from 'lucide-react';
+import { CheckCircle2, Eye, Loader2, LogIn, Search } from 'lucide-react';
 import { apiRequest, downloadReportFile } from '@/lib/api-client';
 import type {
   AlertRecord,
@@ -27,18 +28,39 @@ import type {
 } from '@/lib/api-types';
 import { useAuth } from '@/lib/auth-context';
 import { AuthScreen } from './auth-screen';
-import { BatchDetailDrawer } from './batch-detail-drawer';
-import { CycleCountModal } from './cycle-count-modal';
-import { CycleCountsAuditView } from './cycle-counts-audit-view';
-import { ExpiryWatchlistView } from './expiry-watchlist-view';
-import { InventoryLedgerView } from './inventory-ledger-view';
-import { InvestigationDrawer } from './investigation-drawer';
-import { InvestigationsView } from './investigations-view';
-import { MovementsView } from './movements-view';
-import { OverviewView } from './overview-view';
-import { SettingsView } from './settings-view';
 import { SidebarNav } from './sidebar-nav';
 import { TopControlStrip } from './top-control-strip';
+
+const BatchDetailDrawer = dynamic(() =>
+  import('./batch-detail-drawer').then((m) => m.BatchDetailDrawer)
+);
+const CycleCountModal = dynamic(() =>
+  import('./cycle-count-modal').then((m) => m.CycleCountModal)
+);
+const CycleCountsAuditView = dynamic(() =>
+  import('./cycle-counts-audit-view').then((m) => m.CycleCountsAuditView)
+);
+const ExpiryWatchlistView = dynamic(() =>
+  import('./expiry-watchlist-view').then((m) => m.ExpiryWatchlistView)
+);
+const InventoryLedgerView = dynamic(() =>
+  import('./inventory-ledger-view').then((m) => m.InventoryLedgerView)
+);
+const InvestigationDrawer = dynamic(() =>
+  import('./investigation-drawer').then((m) => m.InvestigationDrawer)
+);
+const InvestigationsView = dynamic(() =>
+  import('./investigations-view').then((m) => m.InvestigationsView)
+);
+const MovementsView = dynamic(() =>
+  import('./movements-view').then((m) => m.MovementsView)
+);
+const OverviewView = dynamic(() =>
+  import('./overview-view').then((m) => m.OverviewView)
+);
+const SettingsView = dynamic(() =>
+  import('./settings-view').then((m) => m.SettingsView)
+);
 
 export function StockShieldApp() {
   const { token, user, isLoadingAuth, logout, hasRole } = useAuth();
@@ -81,6 +103,8 @@ export function StockShieldApp() {
   const canWrite = hasRole('super_admin', 'manager', 'inventory_staff');
   const canManageOrg = hasRole('super_admin', 'manager');
   const canViewAudit = hasRole('super_admin', 'manager', 'auditor');
+  const canExportReports = hasRole('super_admin', 'manager', 'inventory_staff', 'auditor');
+  const isGuest = user?.role === 'guest';
   const enabled = Boolean(token && user);
 
   const storeQueryParam = selectedStoreId !== 'all' ? `?store_id=${selectedStoreId}` : '';
@@ -230,7 +254,7 @@ export function StockShieldApp() {
   const openAlertsCount = summary?.open_alerts_count ?? 0;
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#0B1C30]">
+    <div className="min-h-screen overflow-x-hidden bg-[#F8FAFC] text-[#0B1C30]">
       <SidebarNav
         activeSection={activeSection}
         onSelectSection={setActiveSection}
@@ -242,7 +266,7 @@ export function StockShieldApp() {
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
-      <div className="flex min-h-screen flex-col md:pl-[72px] xl:pl-[260px]">
+      <div className="flex min-h-screen min-w-0 flex-col md:pl-[72px] xl:pl-[260px]">
         <TopControlStrip
           activeSection={activeSection}
           searchQuery={searchQuery}
@@ -257,7 +281,7 @@ export function StockShieldApp() {
         />
 
         <div className="flex flex-wrap items-center gap-2.5 border-b border-[#E2E8F0] bg-white px-4 py-2.5 lg:hidden">
-          <div className="relative flex-1 min-w-[200px]">
+          <div className="relative flex-1 min-w-0">
             <Search
               className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#94A3B8]"
               aria-hidden="true"
@@ -285,7 +309,26 @@ export function StockShieldApp() {
           </select>
         </div>
 
-        <main className="flex-1 p-4 md:p-5 xl:p-6">
+        {isGuest && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#BFDBFE] bg-[#EFF6FF] px-4 py-2.5 text-[12px] text-[#1E3A8A] md:px-6">
+            <div className="flex items-center gap-2 min-w-0">
+              <Eye className="h-4 w-4 shrink-0 text-[#2563EB]" aria-hidden="true" />
+              <span>
+                <strong className="font-semibold">Guest Preview Mode (Read-Only):</strong> Inspect live telemetry, FEFO batches, alerts, and workflows. Creating records, stock adjustments, approvals, and exports are disabled.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={logout}
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[5px] border border-[#93C5FD] bg-white px-2.5 text-[11px] font-semibold text-[#1D4ED8] hover:bg-[#DBEAFE]"
+            >
+              <LogIn className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sign In with Role Account</span>
+            </button>
+          </div>
+        )}
+
+        <main className="min-w-0 flex-1 p-4 md:p-5 xl:p-6">
           {activeSection === 'overview' && summary && (
             <OverviewView
               summary={summary}
@@ -449,6 +492,7 @@ export function StockShieldApp() {
               notificationLogs={notificationLogs}
               canStartCount={canWrite}
               canViewAudit={canViewAudit}
+              canExportReports={canExportReports}
               onOpenCycleCountModal={() => setCycleCountModalOpen(true)}
               onExportReport={async (reportType, format) => {
                 await downloadReportFile(reportType, format, token);

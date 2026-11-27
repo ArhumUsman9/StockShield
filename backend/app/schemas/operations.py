@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any, List, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.entities import (
     AlertSeverity,
@@ -13,12 +13,24 @@ from app.models.entities import (
     MovementType,
     StockCountStatus,
 )
+from app.utils.security import (
+    IDEMPOTENCY_KEY_RE,
+    REASON_CODE_RE,
+    REFERENCE_NO_RE,
+    normalize_text,
+)
+
+_MAX_QTY = 1_000_000
 
 
-class StockMovementCreateRequest(BaseModel):
+class _StrictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class StockMovementCreateRequest(_StrictRequest):
     batch_id: UUID
     movement_type: MovementType
-    quantity: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=_MAX_QTY)
     adjustment_direction: Optional[str] = Field(
         default=None,
         pattern="^(increase|decrease)$",
@@ -26,13 +38,59 @@ class StockMovementCreateRequest(BaseModel):
     reason_code: str = Field(default="", max_length=80)
     notes: str = Field(default="", max_length=1000)
     reference_no: str = Field(default="", max_length=80)
+    idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=80)
+
+    @field_validator("reason_code")
+    @classmethod
+    def validate_reason(cls, v: str) -> str:
+        cleaned = normalize_text(v)
+        if cleaned and not REASON_CODE_RE.match(cleaned):
+            raise ValueError("reason_code contains unsupported characters.")
+        return cleaned
+
+    @field_validator("notes")
+    @classmethod
+    def clean_notes(cls, v: str) -> str:
+        return normalize_text(v, allow_newlines=True)
+
+    @field_validator("reference_no")
+    @classmethod
+    def validate_ref(cls, v: str) -> str:
+        cleaned = v.strip()
+        if cleaned and not REFERENCE_NO_RE.match(cleaned):
+            raise ValueError("reference_no contains unsupported characters.")
+        return cleaned
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def validate_idempotency(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return None
+        if not IDEMPOTENCY_KEY_RE.match(v):
+            raise ValueError("idempotency_key must be 8-80 safe characters.")
+        return v
 
 
-class StoreTransferRequest(BaseModel):
+class StoreTransferRequest(_StrictRequest):
     source_batch_id: UUID
     destination_store_id: UUID
-    quantity: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=_MAX_QTY)
     notes: str = Field(default="", max_length=500)
+    idempotency_key: Optional[str] = Field(default=None, min_length=8, max_length=80)
+
+    @field_validator("notes")
+    @classmethod
+    def clean_notes(cls, v: str) -> str:
+        return normalize_text(v, allow_newlines=True)
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def validate_idempotency(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or v == "":
+            return None
+        if not IDEMPOTENCY_KEY_RE.match(v):
+            raise ValueError("idempotency_key must be 8-80 safe characters.")
+        return v
 
 
 class StockTransactionResponse(BaseModel):
@@ -59,19 +117,24 @@ class StockTransactionResponse(BaseModel):
     created_at: datetime
 
 
-class StockCountCreateRequest(BaseModel):
+class StockCountCreateRequest(_StrictRequest):
     store_id: UUID
     notes: str = Field(default="", max_length=500)
-    batch_ids: Optional[List[UUID]] = None
+    batch_ids: Optional[List[UUID]] = Field(default=None, max_length=500)
+
+    @field_validator("notes")
+    @classmethod
+    def clean_notes(cls, v: str) -> str:
+        return normalize_text(v, allow_newlines=True)
 
 
-class StockCountItemSubmit(BaseModel):
+class StockCountItemSubmit(_StrictRequest):
     batch_id: UUID
-    physical_qty: int = Field(ge=0)
+    physical_qty: int = Field(ge=0, le=_MAX_QTY)
 
 
-class StockCountSubmitRequest(BaseModel):
-    items: List[StockCountItemSubmit] = Field(min_length=1)
+class StockCountSubmitRequest(_StrictRequest):
+    items: List[StockCountItemSubmit] = Field(min_length=1, max_length=500)
     complete_session: bool = True
 
 
@@ -137,16 +200,21 @@ class AlertResponse(BaseModel):
     history: List[AlertHistoryResponse] = []
 
 
-class AlertUpdateRequest(BaseModel):
+class AlertUpdateRequest(_StrictRequest):
     status: Optional[AlertStatus] = None
     is_read: Optional[bool] = None
     assigned_to_id: Optional[UUID] = None
     note: str = Field(default="", max_length=500)
 
+    @field_validator("note")
+    @classmethod
+    def clean_note(cls, v: str) -> str:
+        return normalize_text(v, allow_newlines=True)
 
-class ApprovalCreateRequest(BaseModel):
+
+class ApprovalCreateRequest(_StrictRequest):
     batch_id: UUID
-    requested_delta: int
+    requested_delta: int = Field(ge=-_MAX_QTY, le=_MAX_QTY)
     reason_code: str = Field(min_length=2, max_length=80)
     notes: str = Field(default="", max_length=500)
 
@@ -157,10 +225,28 @@ class ApprovalCreateRequest(BaseModel):
             raise ValueError("requested_delta must not be zero")
         return v
 
+    @field_validator("reason_code")
+    @classmethod
+    def validate_reason(cls, v: str) -> str:
+        cleaned = normalize_text(v)
+        if not REASON_CODE_RE.match(cleaned):
+            raise ValueError("reason_code contains unsupported characters.")
+        return cleaned
 
-class ApprovalReviewRequest(BaseModel):
+    @field_validator("notes")
+    @classmethod
+    def clean_notes(cls, v: str) -> str:
+        return normalize_text(v, allow_newlines=True)
+
+
+class ApprovalReviewRequest(_StrictRequest):
     decision: str = Field(pattern="^(approved|rejected)$")
     rejection_reason: str = Field(default="", max_length=500)
+
+    @field_validator("rejection_reason")
+    @classmethod
+    def clean_rejection(cls, v: str) -> str:
+        return normalize_text(v, allow_newlines=True)
 
 
 class ApprovalResponse(BaseModel):

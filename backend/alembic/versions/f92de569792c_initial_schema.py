@@ -1,8 +1,8 @@
 """initial_schema
 
-Revision ID: 5a0ddc11087c
+Revision ID: f92de569792c
 Revises: 
-Create Date: 2026-11-25 08:52:29.926861
+Create Date: 2026-11-25 19:30:13.602544
 
 """
 from typing import Sequence, Union
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 import app.models.types
 
 
-revision: str = '5a0ddc11087c'
+revision: str = 'f92de569792c'
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None

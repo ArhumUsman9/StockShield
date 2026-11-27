@@ -8,7 +8,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
-from app.middleware.auth import enforce_store_access, get_current_org, get_current_user
+from app.middleware.auth import enforce_store_access, get_current_org
+from app.middleware.rate_limit import rate_limit_user
+from app.middleware.rbac import Permission, require_permission
 from app.models.entities import (
     Alert,
     AlertStatus,
@@ -35,7 +37,8 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard Telemetry"])
 @router.get("/summary", response_model=DashboardSummaryResponse)
 def get_dashboard_summary(
     store_id: Optional[UUID] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.DASHBOARD_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):

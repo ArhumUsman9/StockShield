@@ -1,0 +1,69 @@
+name: StockShield Security & Quality Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-security-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Lint frontend
+        run: npm run lint
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+      - name: Run frontend Vitest & engine tests
+        run: |
+          npm test
+          npx tsx --test lib/inventory-engine.test.ts
+      - name: Build Next.js production bundle
+        run: npm run build
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high || true
+
+  backend-security-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Python dependencies & security auditors
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pip-audit bandit
+      - name: Run Alembic migrations & Pytest security suite
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          pytest tests -v
+      - name: Run Bandit SAST & pip-audit
+        run: |
+          bandit -r backend/app -ll
+          pip-audit -r backend/requirements.txt
+
+  secret-hygiene-and-iac-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for hardcoded secrets or dangerous DOM sinks
+        run: |
+          if grep -rnE "AKIA[0-9A-Z]{16}|-----BEGIN (RSA|EC|OPENSSH) PRIVATE KEY-----|dangerouslySetInnerHTML" app components lib backend/app infra; then
+            echo "Potential hardcoded secret or unsafe DOM sink detected"
+            exit 1
+          fi
+      - name: Validate SAM template YAML syntax
+        run: |
+          pip install pyyaml >/dev/null
+          python3 -c "import yaml; class C(yaml.SafeLoader): pass; C.add_multi_constructor('!', lambda l, s, n: None); yaml.load(open('infra/template.yaml'), Loader=C)"

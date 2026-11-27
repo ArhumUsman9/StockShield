@@ -5,8 +5,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
-from app.middleware.auth import get_client_ip, get_current_org, get_current_user, require_roles
-from app.models.entities import AuditLog, NotificationLog, Organization, User, UserRole
+from app.middleware.auth import get_client_ip, get_current_org
+from app.middleware.rate_limit import rate_limit_user
+from app.middleware.rbac import Permission, require_permission
+from app.models.entities import AuditLog, NotificationLog, Organization, User
 from app.schemas.inventory import OrganizationSettingsResponse, OrganizationSettingsUpdateRequest
 from app.schemas.operations import AuditLogResponse
 from app.services.audit_service import record_audit_log
@@ -17,12 +19,20 @@ from app.services.report_service import (
     render_csv_bytes,
     render_pdf_bytes,
 )
+from app.utils.security import log_security_event, sanitize_filename
 
 router = APIRouter(tags=["Reports, Audit & Settings"])
 
 
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.get("/reports/catalog")
-def list_report_catalog(_user: User = Depends(get_current_user)):
+def list_report_catalog(
+    _user: User = Depends(require_permission(Permission.DASHBOARD_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
+):
     return [
         {"key": k, "title": v, "formats": ["csv", "pdf"]}
         for k, v in REPORT_TYPES.items()
@@ -32,9 +42,10 @@ def list_report_catalog(_user: User = Depends(get_current_user)):
 @router.get("/reports/export")
 def export_report(
     request: Request,
-    report_type: str = Query(...),
+    report_type: str = Query(..., min_length=2, max_length=64, pattern="^[a-z_]+$"),
     format: str = Query(default="csv", pattern="^(csv|pdf)$"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.REPORT_EXPORT)),
+    _rl: User = Depends(rate_limit_user("reports")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -44,7 +55,7 @@ def export_report(
         raise HTTPException(status_code=400, detail=str(exc))
 
     ext = format.lower()
-    filename = f"stockshield_{report_type}.{ext}"
+    filename = sanitize_filename(f"stockshield_{report_type}.{ext}", f"stockshield_report.{ext}")
     if ext == "csv":
         content = render_csv_bytes(headers, rows)
         media_type = "text/csv; charset=utf-8"
@@ -53,6 +64,7 @@ def export_report(
         media_type = "application/pdf"
 
     s3_url = maybe_upload_report_to_s3(org.id, filename, content, media_type)
+    ip = get_client_ip(request)
 
     record_audit_log(
         db,
@@ -62,12 +74,25 @@ def export_report(
         entity_type="report",
         entity_id=report_type,
         details={"format": ext, "rows": len(rows), "s3_archived": bool(s3_url)},
-        ip_address=get_client_ip(request),
+        ip_address=ip,
     )
     db.commit()
 
+    log_security_event(
+        "report.exported",
+        severity="INFO",
+        request_id=getattr(request.state, "request_id", ""),
+        ip_address=ip,
+        user_id=str(current_user.id),
+        org_id=str(org.id),
+        status_code=200,
+        metadata={"report_type": report_type, "format": ext, "rows": len(rows)},
+    )
+
     resp_headers = {
         "Content-Disposition": f'attachment; filename="{filename}"',
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
     }
     if s3_url:
         resp_headers["X-StockShield-S3-URL"] = s3_url
@@ -77,25 +102,24 @@ def export_report(
 
 @router.get("/audit-logs", response_model=List[AuditLogResponse])
 def list_audit_logs(
-    action: Optional[str] = Query(default=None),
+    action: Optional[str] = Query(default=None, max_length=120),
     limit: int = Query(default=100, ge=1, le=500),
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.AUDITOR)
-    ),
+    _current_user: User = Depends(require_permission(Permission.AUDIT_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
     stmt = select(AuditLog).where(AuditLog.organization_id == org.id)
     if action and action.strip():
-        stmt = stmt.where(AuditLog.action.ilike(f"%{action.strip()}%"))
+        escaped = _escape_like(action.strip())
+        stmt = stmt.where(AuditLog.action.ilike(f"%{escaped}%", escape="\\"))
     return db.execute(stmt.order_by(AuditLog.created_at.desc()).limit(limit)).scalars().all()
 
 
 @router.get("/notifications/logs")
 def list_notification_logs(
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.AUDITOR)
-    ),
+    _current_user: User = Depends(require_permission(Permission.AUDIT_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -121,7 +145,8 @@ def list_notification_logs(
 
 @router.get("/settings", response_model=OrganizationSettingsResponse)
 def get_organization_settings(
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_permission(Permission.SETTINGS_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
 ):
     return org
@@ -131,7 +156,8 @@ def get_organization_settings(
 def update_organization_settings(
     payload: OrganizationSettingsUpdateRequest,
     request: Request,
-    current_user: User = Depends(require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER)),
+    current_user: User = Depends(require_permission(Permission.SETTINGS_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -144,6 +170,14 @@ def update_organization_settings(
         raise HTTPException(
             status_code=422,
             detail="Expiry day thresholds must strictly descend: safe > upcoming > warning > critical >= 1.",
+        )
+
+    next_start = payload.workday_start_hour if payload.workday_start_hour is not None else org.workday_start_hour
+    next_end = payload.workday_end_hour if payload.workday_end_hour is not None else org.workday_end_hour
+    if next_end <= next_start:
+        raise HTTPException(
+            status_code=422,
+            detail="workday_end_hour must be greater than workday_start_hour.",
         )
 
     for field in (

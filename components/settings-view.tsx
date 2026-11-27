@@ -285,52 +285,58 @@ export function SettingsView({
             </h2>
           </div>
 
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              setErrorMsg(null);
-              try {
-                await onChangePassword(curPw, newPw);
-                setCurPw('');
-                setNewPw('');
-              } catch (err) {
-                setErrorMsg(err instanceof Error ? err.message : 'Password change failed.');
-              }
-            }}
-            className="space-y-3"
-          >
-            <div>
-              <label className="block text-[12px] font-medium text-[#434655]">
-                Current Password
-              </label>
-              <input
-                type="password"
-                required
-                value={curPw}
-                onChange={(e) => setCurPw(e.target.value)}
-                className="mt-1 h-[36px] w-full rounded-[6px] border border-[#CBD5E1] px-3 text-[13px]"
-              />
+          {currentUser.role === 'guest' ? (
+            <div className="rounded-[6px] border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-[12px] text-[#434655]">
+              Guest Preview accounts have strictly read-only access. Sign in with a role account to update profile or security settings.
             </div>
-            <div>
-              <label className="block text-[12px] font-medium text-[#434655]">
-                New Password (min 8 chars)
-              </label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPw}
-                onChange={(e) => setNewPw(e.target.value)}
-                className="mt-1 h-[36px] w-full rounded-[6px] border border-[#CBD5E1] px-3 text-[13px]"
-              />
-            </div>
-            <button
-              type="submit"
-              className="h-[36px] rounded-[6px] bg-[#2563EB] px-4 text-[12px] font-semibold text-white hover:bg-[#1D4ED8]"
+          ) : (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setErrorMsg(null);
+                try {
+                  await onChangePassword(curPw, newPw);
+                  setCurPw('');
+                  setNewPw('');
+                } catch (err) {
+                  setErrorMsg(err instanceof Error ? err.message : 'Password change failed.');
+                }
+              }}
+              className="space-y-3"
             >
-              Update Password
-            </button>
-          </form>
+              <div>
+                <label className="block text-[12px] font-medium text-[#434655]">
+                  Current Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={curPw}
+                  onChange={(e) => setCurPw(e.target.value)}
+                  className="mt-1 h-[36px] w-full rounded-[6px] border border-[#CBD5E1] px-3 text-[13px]"
+                />
+              </div>
+              <div>
+                <label className="block text-[12px] font-medium text-[#434655]">
+                  New Password (min 8 chars)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newPw}
+                  onChange={(e) => setNewPw(e.target.value)}
+                  className="mt-1 h-[36px] w-full rounded-[6px] border border-[#CBD5E1] px-3 text-[13px]"
+                />
+              </div>
+              <button
+                type="submit"
+                className="h-[36px] rounded-[6px] bg-[#2563EB] px-4 text-[12px] font-semibold text-white hover:bg-[#1D4ED8]"
+              >
+                Update Password
+              </button>
+            </form>
+          )}
         </section>
       </div>
 
@@ -381,6 +387,7 @@ export function SettingsView({
                 <option value="inventory_staff">Inventory Staff</option>
                 <option value="manager">Manager</option>
                 <option value="auditor">Auditor</option>
+                <option value="guest">Guest (Read-Only)</option>
                 {currentUser.role === 'super_admin' && (
                   <option value="super_admin">Super Admin</option>
                 )}
@@ -425,6 +432,7 @@ export function SettingsView({
                     manager: 'Manager',
                     inventory_staff: 'Inventory Staff',
                     auditor: 'Auditor',
+                    guest: 'Guest (Read-Only)',
                   };
                   return (
                     <tr key={u.id} className="h-11 border-b border-[#F1F5F9] last:border-b-0">

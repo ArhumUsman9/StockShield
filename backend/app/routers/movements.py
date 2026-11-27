@@ -1,12 +1,14 @@
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
-from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org, get_current_user, require_roles
+from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org
+from app.middleware.rate_limit import rate_limit_user
+from app.middleware.rbac import Permission, require_permission
 from app.models.entities import (
     Batch,
     MovementType,
@@ -24,6 +26,7 @@ from app.schemas.operations import (
     StoreTransferRequest,
 )
 from app.services.stock_service import execute_stock_movement, execute_store_transfer
+from app.utils.security import IDEMPOTENCY_KEY_RE
 
 router = APIRouter(prefix="/movements", tags=["Stock Movements"])
 
@@ -65,9 +68,10 @@ def list_movements(
     store_id: Optional[UUID] = Query(default=None),
     movement_type: Optional[MovementType] = Query(default=None),
     min_risk_score: Optional[int] = Query(default=None, ge=0, le=100),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=10000),
     page_size: int = Query(default=50, ge=1, le=200),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.MOVEMENT_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -111,12 +115,18 @@ def list_movements(
 def record_movement(
     payload: StockMovementCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(require_permission(Permission.MOVEMENT_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
+    idem_key = payload.idempotency_key or idempotency_key_header
+    if idem_key is not None:
+        idem_key = idem_key.strip()
+        if not IDEMPOTENCY_KEY_RE.match(idem_key):
+            raise HTTPException(status_code=422, detail="Invalid Idempotency-Key format.")
+
     batch = db.execute(
         select(Batch).where(Batch.id == payload.batch_id, Batch.organization_id == org.id)
     ).scalar_one_or_none()
@@ -135,6 +145,7 @@ def record_movement(
         reason_code=payload.reason_code,
         notes=payload.notes,
         reference_no=payload.reference_no,
+        idempotency_key=idem_key,
         ip_address=get_client_ip(request),
     )
     db.commit()
@@ -149,12 +160,18 @@ def record_movement(
 def transfer_between_stores(
     payload: StoreTransferRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    idempotency_key_header: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(require_permission(Permission.MOVEMENT_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
+    idem_key = payload.idempotency_key or idempotency_key_header
+    if idem_key is not None:
+        idem_key = idem_key.strip()
+        if not IDEMPOTENCY_KEY_RE.match(idem_key):
+            raise HTTPException(status_code=422, detail="Invalid Idempotency-Key format.")
+
     batch = db.execute(
         select(Batch).where(Batch.id == payload.source_batch_id, Batch.organization_id == org.id)
     ).scalar_one_or_none()
@@ -170,6 +187,7 @@ def transfer_between_stores(
         destination_store_id=payload.destination_store_id,
         quantity=payload.quantity,
         notes=payload.notes,
+        idempotency_key=idem_key,
         ip_address=get_client_ip(request),
     )
     db.commit()

@@ -42,7 +42,7 @@ def db_session():
 
 @pytest.fixture()
 def client(db_session):
-    reset_rate_limiter()
+    reset_rate_limiter(db_session)
 
     def _override_get_db():
         try:

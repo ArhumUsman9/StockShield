@@ -18,8 +18,9 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
 )
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, Session, mapped_column, relationship
 
 from app.config.database import Base
 from app.models.types import GUID
@@ -31,6 +32,7 @@ class UserRole(str, enum.Enum):
     MANAGER = "manager"
     INVENTORY_STAFF = "inventory_staff"
     AUDITOR = "auditor"
+    GUEST = "guest"
 
 
 class ExpiryStatus(str, enum.Enum):
@@ -153,6 +155,9 @@ class User(Base):
     )
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     notify_on_critical: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    failed_login_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
@@ -281,6 +286,7 @@ class Batch(Base):
 class StockTransaction(Base):
     __tablename__ = "stock_transactions"
     __table_args__ = (
+        UniqueConstraint("organization_id", "idempotency_key", name="uq_tx_org_idempotency_key"),
         Index("ix_tx_org_created", "organization_id", "created_at"),
         Index("ix_tx_batch_created", "batch_id", "created_at"),
         Index("ix_tx_actor_created", "performed_by_id", "created_at"),
@@ -313,6 +319,7 @@ class StockTransaction(Base):
     reason_code: Mapped[str] = mapped_column(String(80), nullable=False, default="")
     notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
     reference_no: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
     risk_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     risk_level: Mapped[str] = mapped_column(String(24), nullable=False, default="low")
     triggered_rules: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
@@ -505,3 +512,28 @@ class NotificationLog(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     provider_message_id: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class RateLimitBucket(Base):
+    __tablename__ = "rate_limit_buckets"
+
+    bucket_key: Mapped[str] = mapped_column(String(180), primary_key=True)
+    window_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    request_count: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+@event.listens_for(Session, "before_flush")
+def _enforce_append_only_ledgers(session: Session, _flush_context: Any, _instances: Any) -> None:
+    for obj in session.dirty:
+        if isinstance(obj, (AuditLog, StockTransaction)) and session.is_modified(
+            obj, include_collections=False
+        ):
+            raise ValueError(
+                f"{obj.__class__.__name__} records are append-only and cannot be modified."
+            )
+    for obj in session.deleted:
+        if isinstance(obj, (AuditLog, StockTransaction)):
+            raise ValueError(
+                f"{obj.__class__.__name__} records are append-only and cannot be deleted."
+            )

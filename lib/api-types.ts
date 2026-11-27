@@ -1,4 +1,4 @@
-export type UserRole = 'super_admin' | 'manager' | 'inventory_staff' | 'auditor';
+export type UserRole = 'super_admin' | 'manager' | 'inventory_staff' | 'auditor' | 'guest';
 
 export type ExpiryStatus = 'safe' | 'upcoming' | 'warning' | 'critical' | 'expired';
 
@@ -38,6 +38,7 @@ export interface BootstrapStatus {
   needs_bootstrap: boolean;
   auth_mode: string;
   cognito_enabled: boolean;
+  guest_preview_enabled?: boolean;
 }
 
 export interface UserProfile {

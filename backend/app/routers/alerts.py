@@ -6,7 +6,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
-from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org, get_current_user, require_roles
+from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org
+from app.middleware.rate_limit import rate_limit_user
+from app.middleware.rbac import Permission, has_permission, require_permission
 from app.models.entities import (
     Alert,
     AlertHistory,
@@ -32,6 +34,7 @@ from app.schemas.operations import (
 )
 from app.services.audit_service import record_audit_log
 from app.services.stock_service import request_adjustment_approval, review_approval
+from app.utils.security import log_security_event
 from app.utils.time import utc_now
 
 router = APIRouter(tags=["Alerts & Approvals"])
@@ -92,7 +95,8 @@ def list_alerts(
     severity: Optional[AlertSeverity] = Query(default=None),
     status_filter: Optional[AlertStatus] = Query(default=None, alias="status"),
     store_id: Optional[UUID] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.ALERT_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -123,11 +127,8 @@ def update_alert(
     alert_id: UUID,
     payload: AlertUpdateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(
-            UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.AUDITOR, UserRole.INVENTORY_STAFF
-        )
-    ),
+    current_user: User = Depends(require_permission(Permission.ALERT_TRIAGE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -153,7 +154,16 @@ def update_alert(
 
     if payload.status is not None and payload.status != alert.status:
         if payload.status in (AlertStatus.RESOLVED, AlertStatus.FALSE_POSITIVE):
-            if current_user.role == UserRole.INVENTORY_STAFF:
+            if not has_permission(current_user, Permission.ALERT_RESOLVE):
+                log_security_event(
+                    "rbac.alert_resolve_denied",
+                    severity="HIGH",
+                    request_id=getattr(request.state, "request_id", ""),
+                    ip_address=get_client_ip(request),
+                    user_id=str(current_user.id),
+                    org_id=str(org.id),
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Only Managers, Auditors, or Super Admins can close investigations.",
@@ -228,7 +238,8 @@ def _to_approval_response(db: Session, apr: Approval) -> ApprovalResponse:
 @router.get("/approvals", response_model=List[ApprovalResponse])
 def list_approvals(
     status_filter: Optional[ApprovalStatus] = Query(default=None, alias="status"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.APPROVAL_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -245,9 +256,8 @@ def list_approvals(
 def create_approval_request(
     payload: ApprovalCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.APPROVAL_REQUEST)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -278,7 +288,8 @@ def review_approval_request(
     approval_id: UUID,
     payload: ApprovalReviewRequest,
     request: Request,
-    current_user: User = Depends(require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER)),
+    current_user: User = Depends(require_permission(Permission.APPROVAL_REVIEW)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):

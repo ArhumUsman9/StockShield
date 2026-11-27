@@ -29,6 +29,7 @@ interface CycleCountsAuditViewProps {
   notificationLogs: NotificationLogRecord[];
   canStartCount: boolean;
   canViewAudit: boolean;
+  canExportReports: boolean;
   onOpenCycleCountModal: () => void;
   onExportReport: (reportType: string, format: 'csv' | 'pdf') => Promise<void>;
 }
@@ -41,6 +42,7 @@ export function CycleCountsAuditView({
   notificationLogs,
   canStartCount,
   canViewAudit,
+  canExportReports,
   onOpenCycleCountModal,
   onExportReport,
 }: CycleCountsAuditViewProps) {
@@ -68,7 +70,8 @@ export function CycleCountsAuditView({
               Cycle Counts, Discrepancies, Reports &amp; Immutable Audit
             </h2>
             <p className="text-[12px] text-[#64748B]">
-              {stockCounts.length} count sessions · {discrepancies.length} variances · {reportCatalog.length} exportable compliance reports
+              {stockCounts.length} count {stockCounts.length === 1 ? 'session' : 'sessions'} · {discrepancies.length}{' '}
+              {discrepancies.length === 1 ? 'variance' : 'variances'} · {reportCatalog.length} exportable compliance reports
             </p>
           </div>
         </div>
@@ -246,18 +249,20 @@ export function CycleCountsAuditView({
               <div className="mt-4 flex items-center gap-2 pt-3 border-t border-[#F1F5F9]">
                 <button
                   type="button"
-                  disabled={exportingKey === `${rep.key}-csv`}
+                  disabled={!canExportReports || exportingKey === `${rep.key}-csv`}
                   onClick={() => handleExport(rep.key, 'csv')}
-                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[6px] border border-[#CBD5E1] bg-white px-3 text-[12px] font-semibold text-[#0B1C30] hover:bg-[#F8FAFC]"
+                  title={canExportReports ? 'Download CSV report' : 'Read-only in Guest Preview'}
+                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[6px] border border-[#CBD5E1] bg-white px-3 text-[12px] font-semibold text-[#0B1C30] hover:bg-[#F8FAFC] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <FileSpreadsheet className="h-3.5 w-3.5 text-[#16A34A]" />
                   <span>{exportingKey === `${rep.key}-csv` ? 'Exporting...' : 'Export CSV'}</span>
                 </button>
                 <button
                   type="button"
-                  disabled={exportingKey === `${rep.key}-pdf`}
+                  disabled={!canExportReports || exportingKey === `${rep.key}-pdf`}
                   onClick={() => handleExport(rep.key, 'pdf')}
-                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[6px] bg-[#101828] px-3 text-[12px] font-semibold text-white hover:bg-[#1E293B]"
+                  title={canExportReports ? 'Download PDF report' : 'Read-only in Guest Preview'}
+                  className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-[6px] bg-[#101828] px-3 text-[12px] font-semibold text-white hover:bg-[#1E293B] disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <FileText className="h-3.5 w-3.5" />
                   <span>{exportingKey === `${rep.key}-pdf` ? 'Building...' : 'Export PDF'}</span>

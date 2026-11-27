@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.config.database import get_db
 from app.detection.expiry_engine import ExpiryThresholds, classify_expiry_status, run_expiry_scan_for_org
-from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org, get_current_user, require_roles
+from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org
+from app.middleware.rate_limit import enforce_rate_limit, rate_limit_user
+from app.middleware.rbac import Permission, require_permission
 from app.models.entities import (
     Batch,
     Category,
@@ -29,6 +31,10 @@ from app.services.notification_service import dispatch_alert_notification
 from app.utils.time import utc_today
 
 router = APIRouter(prefix="/batches", tags=["Batches & Expiry"])
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _to_batch_response(
@@ -70,16 +76,23 @@ def _to_batch_response(
 
 @router.get("", response_model=PaginatedResponse[BatchResponse])
 def list_batches(
+    request: Request,
     store_id: Optional[UUID] = Query(default=None),
     product_id: Optional[UUID] = Query(default=None),
     expiry_status: Optional[ExpiryStatus] = Query(default=None),
-    search: Optional[str] = Query(default=None),
-    page: int = Query(default=1, ge=1),
+    search: Optional[str] = Query(default=None, max_length=120),
+    page: int = Query(default=1, ge=1, le=10000),
     page_size: int = Query(default=100, ge=1, le=200),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.BATCH_READ)),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(
+        db,
+        request,
+        tier="search" if (search and search.strip()) else "read",
+        subject=f"user:{current_user.id}",
+    )
     effective_store_id = store_id
     if current_user.role == UserRole.INVENTORY_STAFF and current_user.store_id is not None:
         if store_id is not None:
@@ -101,13 +114,14 @@ def list_batches(
     if expiry_status:
         stmt = stmt.where(Batch.expiry_status == expiry_status)
     if search and search.strip():
-        term = f"%{search.strip()}%"
+        escaped = _escape_like(search.strip())
+        term = f"%{escaped}%"
         stmt = stmt.where(
             or_(
-                Batch.batch_number.ilike(term),
-                Product.name.ilike(term),
-                Product.sku.ilike(term),
-                Batch.aisle_bin.ilike(term),
+                Batch.batch_number.ilike(term, escape="\\"),
+                Product.name.ilike(term, escape="\\"),
+                Product.sku.ilike(term, escape="\\"),
+                Batch.aisle_bin.ilike(term, escape="\\"),
             )
         )
 
@@ -130,9 +144,8 @@ def list_batches(
 def create_batch(
     payload: BatchCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.BATCH_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -149,6 +162,13 @@ def create_batch(
     ).scalar_one_or_none()
     if not store:
         raise HTTPException(status_code=404, detail="Store not found.")
+
+    if payload.supplier_id is not None:
+        sup_check = db.execute(
+            select(Supplier).where(Supplier.id == payload.supplier_id, Supplier.organization_id == org.id)
+        ).scalar_one_or_none()
+        if not sup_check:
+            raise HTTPException(status_code=404, detail="Supplier not found.")
 
     batch_num = payload.batch_number.strip().upper()
     dup = db.execute(
@@ -231,9 +251,8 @@ def create_batch(
 @router.post("/scan-expiry")
 def trigger_expiry_scan(
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF, UserRole.AUDITOR)
-    ),
+    current_user: User = Depends(require_permission(Permission.BATCH_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -268,9 +287,8 @@ def perform_batch_action(
     batch_id: UUID,
     payload: BatchActionRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.BATCH_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):

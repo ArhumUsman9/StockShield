@@ -255,10 +255,12 @@ def build_report_dataset(
 
 
 def render_csv_bytes(headers: List[str], rows: List[List[Any]]) -> bytes:
+    from app.utils.security import sanitize_csv_cell
+
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(headers)
-    writer.writerows(rows)
+    writer.writerow([sanitize_csv_cell(h) for h in headers])
+    writer.writerows([[sanitize_csv_cell(cell) for cell in row] for row in rows])
     return buf.getvalue().encode("utf-8")
 
 
@@ -268,14 +270,19 @@ def render_pdf_bytes(
     headers: List[str],
     rows: List[List[Any]],
 ) -> bytes:
+    import html
+    from app.utils.security import normalize_text
+
+    safe_org_name = html.escape(normalize_text(org_name))
+    safe_title = html.escape(normalize_text(report_title))
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=letter, leftMargin=28, rightMargin=28, topMargin=32, bottomMargin=32)
     styles = getSampleStyleSheet()
     elements = [
-        Paragraph(f"<b>StockShield Compliance Report</b> — {org_name}", styles["Title"]),
+        Paragraph(f"<b>StockShield Compliance Report</b> — {safe_org_name}", styles["Title"]),
         Spacer(1, 6),
         Paragraph(
-            f"{report_title} | Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            f"{safe_title} | Generated {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
             styles["Normal"],
         ),
         Spacer(1, 14),
@@ -312,17 +319,21 @@ def maybe_upload_report_to_s3(
     content: bytes,
     content_type: str,
 ) -> Optional[str]:
+    from app.utils.security import sanitize_filename
+
     settings = get_settings()
     if not settings.s3_reports_bucket:
         return None
+    safe_name = sanitize_filename(filename, "stockshield_report.csv")
     try:
         s3 = boto3.client("s3", region_name=settings.aws_region)
-        key = f"reports/{org_id}/{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}_{filename}"
+        key = f"reports/{org_id}/{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}_{safe_name}"
         s3.put_object(
             Bucket=settings.s3_reports_bucket,
             Key=key,
             Body=content,
             ContentType=content_type,
+            ServerSideEncryption="AES256",
         )
         return s3.generate_presigned_url(
             "get_object",

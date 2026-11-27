@@ -26,6 +26,7 @@ from app.models.entities import (
 )
 from app.services.audit_service import record_audit_log
 from app.services.notification_service import dispatch_alert_notification
+from app.utils.security import log_security_event
 from app.utils.time import utc_now
 
 
@@ -126,9 +127,24 @@ def execute_stock_movement(
     reason_code: str = "",
     notes: str = "",
     reference_no: str = "",
+    idempotency_key: Optional[str] = None,
     ip_address: str = "",
     bypass_approval_gate: bool = False,
 ) -> StockTransaction:
+    clean_idem = idempotency_key.strip()[:80] if idempotency_key else None
+    if clean_idem:
+        dup_tx = db.execute(
+            select(StockTransaction).where(
+                StockTransaction.organization_id == org.id,
+                StockTransaction.idempotency_key == clean_idem,
+            )
+        ).scalar_one_or_none()
+        if dup_tx is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Duplicate stock movement prevented for this idempotency key.",
+            )
+
     stmt = (
         select(Batch)
         .where(Batch.id == batch_id, Batch.organization_id == org.id)
@@ -211,6 +227,7 @@ def execute_stock_movement(
         reason_code=reason_code.strip(),
         notes=notes.strip(),
         reference_no=reference_no.strip() or f"MOV-{str(uuid4())[:8].upper()}",
+        idempotency_key=clean_idem,
         risk_score=risk_score,
         risk_level=risk_level,
         triggered_rules=triggered_rules,
@@ -221,6 +238,15 @@ def execute_stock_movement(
 
     if risk_score >= 51:
         exposure = (Decimal(abs(delta)) * batch.purchase_price).quantize(Decimal("0.01"))
+        log_security_event(
+            "stock.suspicious_movement",
+            severity="HIGH" if risk_score >= 76 else "MEDIUM",
+            ip_address=ip_address,
+            user_id=str(actor.id),
+            org_id=str(org.id),
+            detail=f"Suspicious stock mutation scored {risk_score}% on batch {batch.batch_number}.",
+            metadata={"batch_id": str(batch.id), "delta": delta, "risk_score": risk_score},
+        )
         alert = Alert(
             organization_id=org.id,
             store_id=batch.store_id,
@@ -283,6 +309,7 @@ def execute_store_transfer(
     destination_store_id: UUID,
     quantity: int,
     notes: str = "",
+    idempotency_key: Optional[str] = None,
     ip_address: str = "",
 ) -> tuple[StockTransaction, StockTransaction]:
     source_batch = db.execute(
@@ -310,6 +337,9 @@ def execute_store_transfer(
         )
 
     ref = f"XFER-{str(uuid4())[:8].upper()}"
+    out_idem = f"{idempotency_key[:72]}:out" if idempotency_key else None
+    in_idem = f"{idempotency_key[:72]}:in" if idempotency_key else None
+
     out_tx = execute_stock_movement(
         db,
         org=org,
@@ -320,6 +350,7 @@ def execute_store_transfer(
         reason_code="inter_store_transfer",
         notes=notes or f"Transfer out to {dest_store.code}",
         reference_no=ref,
+        idempotency_key=out_idem,
         ip_address=ip_address,
     )
 
@@ -363,6 +394,7 @@ def execute_store_transfer(
         reason_code="inter_store_transfer",
         notes=notes or f"Transfer received from store {source_batch.store_id}",
         reference_no=ref,
+        idempotency_key=in_idem,
         ip_address=ip_address,
     )
     return out_tx, in_tx
@@ -485,6 +517,21 @@ def review_approval(
         raise HTTPException(status_code=404, detail="Approval request not found.")
     if apr.status != ApprovalStatus.PENDING:
         raise HTTPException(status_code=409, detail=f"Approval is already {apr.status.value}.")
+    if apr.requested_by_id is not None and apr.requested_by_id == reviewer.id:
+        log_security_event(
+            "approval.self_review_blocked",
+            severity="HIGH",
+            ip_address=ip_address,
+            user_id=str(reviewer.id),
+            org_id=str(org.id),
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Self-approval attempt blocked by separation-of-duties policy.",
+            metadata={"approval_id": str(apr.id)},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Separation of duties violation: you cannot review your own adjustment request.",
+        )
 
     now = utc_now()
     apr.reviewed_by_id = reviewer.id

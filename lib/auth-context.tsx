@@ -19,6 +19,7 @@ interface AuthContextValue {
   refreshBootstrap: () => Promise<void>;
   refreshUser: () => Promise<void>;
   login: (email: string, password: string) => Promise<void>;
+  loginAsGuest: () => Promise<void>;
   bootstrap: (payload: {
     organization_name: string;
     full_name: string;
@@ -47,7 +48,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const bootstrapQuery = useQuery({
     queryKey: ['auth', 'bootstrap-status'],
     queryFn: () => apiRequest<BootstrapStatus>('/auth/bootstrap-status'),
-    retry: 2,
+    retry: 5,
+    retryDelay: 2000,
     staleTime: 30_000,
   });
 
@@ -69,6 +71,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         needs_bootstrap: false,
         auth_mode: prev?.auth_mode ?? 'hybrid',
         cognito_enabled: prev?.cognito_enabled ?? false,
+        guest_preview_enabled: prev?.guest_preview_enabled ?? true,
       }));
     },
     [queryClient]
@@ -84,6 +87,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     },
     [applyAuthSession]
   );
+
+  const loginAsGuest = useCallback(async () => {
+    const resp = await apiRequest<AuthTokenResponse>('/auth/guest', {
+      method: 'POST',
+    });
+    applyAuthSession(resp);
+  }, [applyAuthSession]);
 
   const bootstrap = useCallback(
     async (payload: {
@@ -120,10 +130,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(() => {
+    if (token) {
+      void apiRequest('/auth/logout', { method: 'POST', token }).catch(() => undefined);
+    }
     setToken(null);
     setUser(null);
     queryClient.clear();
-  }, [queryClient]);
+  }, [queryClient, token]);
 
   const hasRole = useCallback(
     (...roles: UserRole[]) => {
@@ -143,6 +156,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       refreshBootstrap,
       refreshUser,
       login,
+      loginAsGuest,
       bootstrap,
       register,
       logout,
@@ -157,6 +171,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       refreshBootstrap,
       refreshUser,
       login,
+      loginAsGuest,
       bootstrap,
       register,
       logout,

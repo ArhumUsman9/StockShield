@@ -6,8 +6,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config.database import get_db
-from app.middleware.auth import get_client_ip, get_current_org, get_current_user, require_roles
-from app.models.entities import Batch, Category, Organization, Product, Supplier, User, UserRole
+from app.middleware.auth import get_client_ip, get_current_org
+from app.middleware.rate_limit import enforce_rate_limit, rate_limit_user
+from app.middleware.rbac import Permission, require_permission
+from app.models.entities import Batch, Category, Organization, Product, Supplier, User
 from app.schemas.common import MessageResponse, PaginatedResponse
 from app.schemas.inventory import (
     CategoryCreateRequest,
@@ -21,6 +23,10 @@ from app.schemas.inventory import (
 from app.services.audit_service import record_audit_log
 
 router = APIRouter(tags=["Product Catalog, Categories & Suppliers"])
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _build_product_response(db: Session, org_id: UUID, product: Product) -> ProductResponse:
@@ -55,7 +61,8 @@ def _build_product_response(db: Session, org_id: UUID, product: Product) -> Prod
 
 @router.get("/categories", response_model=List[CategoryResponse])
 def list_categories(
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_permission(Permission.CATALOG_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -72,9 +79,8 @@ def list_categories(
 def create_category(
     payload: CategoryCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.CATALOG_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -105,7 +111,8 @@ def create_category(
 
 @router.get("/suppliers", response_model=List[SupplierResponse])
 def list_suppliers(
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_permission(Permission.CATALOG_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -122,9 +129,8 @@ def list_suppliers(
 def create_supplier(
     payload: SupplierCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.CATALOG_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -161,24 +167,32 @@ def create_supplier(
 
 @router.get("/products", response_model=PaginatedResponse[ProductResponse])
 def list_products(
-    search: Optional[str] = Query(default=None),
+    request: Request,
+    search: Optional[str] = Query(default=None, max_length=120),
     include_archived: bool = Query(default=False),
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=10000),
     page_size: int = Query(default=100, ge=1, le=200),
-    _user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.CATALOG_READ)),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(
+        db,
+        request,
+        tier="search" if (search and search.strip()) else "read",
+        subject=f"user:{current_user.id}",
+    )
     stmt = select(Product).where(Product.organization_id == org.id)
     if not include_archived:
         stmt = stmt.where(Product.is_archived.is_(False))
     if search and search.strip():
-        term = f"%{search.strip()}%"
+        escaped = _escape_like(search.strip())
+        term = f"%{escaped}%"
         stmt = stmt.where(
             or_(
-                Product.sku.ilike(term),
-                Product.name.ilike(term),
-                Product.barcode.ilike(term),
+                Product.sku.ilike(term, escape="\\"),
+                Product.name.ilike(term, escape="\\"),
+                Product.barcode.ilike(term, escape="\\"),
             )
         )
 
@@ -205,9 +219,8 @@ def list_products(
 def create_product(
     payload: ProductCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.CATALOG_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -266,9 +279,8 @@ def update_product(
     product_id: UUID,
     payload: ProductUpdateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.CATALOG_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -277,6 +289,20 @@ def update_product(
     ).scalar_one_or_none()
     if not product:
         raise HTTPException(status_code=404, detail="Product not found.")
+
+    if payload.category_id is not None:
+        cat = db.execute(
+            select(Category).where(Category.id == payload.category_id, Category.organization_id == org.id)
+        ).scalar_one_or_none()
+        if not cat:
+            raise HTTPException(status_code=404, detail="Category not found.")
+
+    if payload.supplier_id is not None:
+        sup = db.execute(
+            select(Supplier).where(Supplier.id == payload.supplier_id, Supplier.organization_id == org.id)
+        ).scalar_one_or_none()
+        if not sup:
+            raise HTTPException(status_code=404, detail="Supplier not found.")
 
     for field in (
         "name",
@@ -312,7 +338,8 @@ def update_product(
 def archive_product(
     product_id: UUID,
     request: Request,
-    current_user: User = Depends(require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER)),
+    current_user: User = Depends(require_permission(Permission.CATALOG_ARCHIVE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):

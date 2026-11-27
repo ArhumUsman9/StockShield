@@ -39,6 +39,7 @@ const ROLE_LABELS: Record<UserProfile['role'], string> = {
   manager: 'Manager',
   inventory_staff: 'Inventory Staff',
   auditor: 'Auditor',
+  guest: 'Guest (Read-Only)',
 };
 
 export function SidebarNav({

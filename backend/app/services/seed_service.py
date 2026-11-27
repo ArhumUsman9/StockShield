@@ -45,35 +45,81 @@ def seed_sample_workspace(db: Session, org: Organization, admin_user: User) -> N
     db.add_all(stores)
     db.flush()
 
-    manager = User(
-        organization_id=org.id,
-        store_id=stores[0].id,
-        email="manager@stockshield.io",
-        full_name="Marcus Vance",
-        password_hash=hash_password("StockShield#2026"),
-        role=UserRole.MANAGER,
-        is_active=True,
+    from sqlalchemy import select
+
+    existing_emails = set(
+        db.execute(
+            select(User.email).where(
+                User.email.in_(
+                    [
+                        "manager@stockshield.io",
+                        "staff@stockshield.io",
+                        "auditor@stockshield.io",
+                        "guest@stockshield.io",
+                    ]
+                )
+            )
+        ).scalars().all()
     )
-    staff = User(
-        organization_id=org.id,
-        store_id=stores[0].id,
-        email="staff@stockshield.io",
-        full_name="Elena Rostova",
-        password_hash=hash_password("StockShield#2026"),
-        role=UserRole.INVENTORY_STAFF,
-        is_active=True,
-    )
-    auditor = User(
-        organization_id=org.id,
-        store_id=None,
-        email="auditor@stockshield.io",
-        full_name="Devon Sterling",
-        password_hash=hash_password("StockShield#2026"),
-        role=UserRole.AUDITOR,
-        is_active=True,
-    )
-    db.add_all([manager, staff, auditor])
-    db.flush()
+
+    seeded_users: list[User] = []
+    if "manager@stockshield.io" not in existing_emails:
+        manager = User(
+            organization_id=org.id,
+            store_id=stores[0].id,
+            email="manager@stockshield.io",
+            full_name="Marcus Vance",
+            password_hash=hash_password("StockShield#2026"),
+            role=UserRole.MANAGER,
+            is_active=True,
+        )
+        seeded_users.append(manager)
+    else:
+        manager = admin_user
+
+    if "staff@stockshield.io" not in existing_emails:
+        staff = User(
+            organization_id=org.id,
+            store_id=stores[0].id,
+            email="staff@stockshield.io",
+            full_name="Elena Rostova",
+            password_hash=hash_password("StockShield#2026"),
+            role=UserRole.INVENTORY_STAFF,
+            is_active=True,
+        )
+        seeded_users.append(staff)
+    else:
+        staff = admin_user
+
+    if "auditor@stockshield.io" not in existing_emails:
+        auditor = User(
+            organization_id=org.id,
+            store_id=None,
+            email="auditor@stockshield.io",
+            full_name="Devon Sterling",
+            password_hash=hash_password("StockShield#2026"),
+            role=UserRole.AUDITOR,
+            is_active=True,
+        )
+        seeded_users.append(auditor)
+    else:
+        auditor = admin_user
+
+    if "guest@stockshield.io" not in existing_emails:
+        guest = User(
+            organization_id=org.id,
+            store_id=None,
+            email="guest@stockshield.io",
+            full_name="Guest Viewer",
+            password_hash=hash_password("StockShield#2026"),
+            role=UserRole.GUEST,
+            is_active=True,
+        )
+        seeded_users.append(guest)
+
+    if seeded_users:
+        db.add_all(seeded_users)
+        db.flush()
 
     cat_cold = Category(organization_id=org.id, name="Biologics & Cold Chain", description="2-8C temperature controlled therapeutics")
     cat_rx = Category(organization_id=org.id, name="Controlled & Specialty Rx", description="High-value prescription inventory")

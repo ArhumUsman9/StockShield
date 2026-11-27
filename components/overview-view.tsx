@@ -41,6 +41,9 @@ export function OverviewView({
   const upcomingBucket = dist.upcoming ?? { batches: 0, units: 0, value: 0 };
   const safeBucket = dist.safe ?? { batches: 0, units: 0, value: 0 };
 
+  const fmtCount = (count: number, singular: string, plural = `${singular}s`) =>
+    `${count} ${count === 1 ? singular : plural}`;
+
   return (
     <div className="space-y-6">
       {/* 4-Column KPI Analytics Row */}
@@ -50,7 +53,7 @@ export function OverviewView({
           value={formatCurrency(totalVal)}
           subtext={`${formatNumber(summary.total_inventory_quantity)} units`}
           deltaPct={summary.total_products > 0 ? 100 : 0}
-          deltaLabel={`${summary.total_products} active SKUs`}
+          deltaLabel={fmtCount(summary.total_products, 'active SKU')}
           positiveIsGood={true}
           icon={DollarSign}
           iconTone="blue"
@@ -59,7 +62,7 @@ export function OverviewView({
         <KpiCard
           label="Expired Inventory Risk"
           value={formatCurrency(expiredVal)}
-          subtext={`${summary.expired_batches_count} batches`}
+          subtext={fmtCount(summary.expired_batches_count, 'batch', 'batches')}
           deltaPct={summary.expired_batches_count > 0 ? -summary.expired_batches_count : 0}
           deltaLabel="auto-quarantined"
           positiveIsGood={true}
@@ -69,7 +72,7 @@ export function OverviewView({
         />
         <KpiCard
           label="Expiring Within 60 Days"
-          value={`${summary.expiring_soon_count} Batches`}
+          value={`${summary.expiring_soon_count} ${summary.expiring_soon_count === 1 ? 'Batch' : 'Batches'}`}
           subtext={formatCurrency(expiringVal)}
           deltaPct={summary.critical_expiry_count}
           deltaLabel={`${summary.critical_expiry_count} critical ≤30d`}
@@ -81,9 +84,9 @@ export function OverviewView({
         <KpiCard
           label="Open Loss & Anomaly Alerts"
           value={`${summary.open_alerts_count} Active`}
-          subtext={`${summary.pending_approvals_count} approvals`}
+          subtext={fmtCount(summary.pending_approvals_count, 'approval')}
           deltaPct={summary.suspicious_adjustments_count + summary.stock_shortages_count}
-          deltaLabel={`${summary.stock_shortages_count} shortages · ${summary.suspicious_adjustments_count} suspicious`}
+          deltaLabel={`${fmtCount(summary.stock_shortages_count, 'shortage')} · ${summary.suspicious_adjustments_count} suspicious`}
           positiveIsGood={false}
           icon={ShieldAlert}
           iconTone="red"
@@ -93,7 +96,7 @@ export function OverviewView({
 
       {/* 12-Column Operational Split */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <div className="space-y-6 lg:col-span-8">
+        <div className="min-w-0 space-y-6 lg:col-span-8">
           <TelemetryChart series={summary.inventory_trends} />
 
           {/* Priority Anomaly & Loss Queue */}
@@ -212,7 +215,7 @@ export function OverviewView({
         </div>
 
         {/* Right 4 Columns: 5-Tier Expiry Horizon & Facility Matrix */}
-        <div className="space-y-6 lg:col-span-4">
+        <div className="min-w-0 space-y-6 lg:col-span-4">
           <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 shadow-[0_1px_2px_0_rgba(16,24,40,0.04)]">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-[16px] font-semibold leading-6 text-[#0B1C30]">
@@ -235,7 +238,7 @@ export function OverviewView({
                 <div className="flex items-center gap-2.5">
                   <StatusBadge tone="critical" icon="critical" label="Expired" />
                   <span className="text-[12px] text-[#64748B] tabular-nums">
-                    {expiredBucket.batches} batches
+                    {fmtCount(expiredBucket.batches, 'batch', 'batches')}
                   </span>
                 </div>
                 <span className="font-mono text-[13px] font-semibold text-[#991B1B] tabular-nums">
@@ -247,7 +250,7 @@ export function OverviewView({
                 <div className="flex items-center gap-2.5">
                   <StatusBadge tone="danger" icon="danger" label="Critical 1–30d" />
                   <span className="text-[12px] text-[#64748B] tabular-nums">
-                    {criticalBucket.batches} batches
+                    {fmtCount(criticalBucket.batches, 'batch', 'batches')}
                   </span>
                 </div>
                 <span className="font-mono text-[13px] font-semibold text-[#DC2626] tabular-nums">
@@ -259,7 +262,7 @@ export function OverviewView({
                 <div className="flex items-center gap-2.5">
                   <StatusBadge tone="warning" icon="warning" label="Warning 31–60d" />
                   <span className="text-[12px] text-[#64748B] tabular-nums">
-                    {warningBucket.batches} batches
+                    {fmtCount(warningBucket.batches, 'batch', 'batches')}
                   </span>
                 </div>
                 <span className="font-mono text-[13px] font-semibold text-[#92400E] tabular-nums">
@@ -271,7 +274,7 @@ export function OverviewView({
                 <div className="flex items-center gap-2.5">
                   <StatusBadge tone="info" icon="clock" label="Upcoming 61–90d" />
                   <span className="text-[12px] text-[#64748B] tabular-nums">
-                    {upcomingBucket.batches} batches
+                    {fmtCount(upcomingBucket.batches, 'batch', 'batches')}
                   </span>
                 </div>
                 <span className="font-mono text-[13px] font-medium text-[#1E40AF] tabular-nums">
@@ -283,7 +286,7 @@ export function OverviewView({
                 <div className="flex items-center gap-2.5">
                   <StatusBadge tone="safe" icon="check" label="Safe > 90d" />
                   <span className="text-[12px] text-[#64748B] tabular-nums">
-                    {safeBucket.batches} batches
+                    {fmtCount(safeBucket.batches, 'batch', 'batches')}
                   </span>
                 </div>
                 <span className="font-mono text-[13px] font-semibold text-[#0B1C30] tabular-nums">

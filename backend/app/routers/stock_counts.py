@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.config.database import get_db
 from app.detection.loss_engine import compute_expected_qty_at_cutoff, evaluate_stock_variance
-from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org, get_current_user, require_roles
+from app.middleware.auth import enforce_store_access, get_client_ip, get_current_org
+from app.middleware.rate_limit import rate_limit_user
+from app.middleware.rbac import Permission, require_permission
 from app.models.entities import (
     Alert,
     AlertHistory,
@@ -81,7 +83,8 @@ def _build_count_response(db: Session, sc: StockCount) -> StockCountResponse:
 @router.get("/stock-counts", response_model=List[StockCountResponse])
 def list_stock_counts(
     store_id: Optional[UUID] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.STOCK_COUNT_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -102,9 +105,8 @@ def list_stock_counts(
 def create_stock_count(
     payload: StockCountCreateRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.STOCK_COUNT_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -170,9 +172,8 @@ def submit_stock_count(
     count_id: UUID,
     payload: StockCountSubmitRequest,
     request: Request,
-    current_user: User = Depends(
-        require_roles(UserRole.SUPER_ADMIN, UserRole.MANAGER, UserRole.INVENTORY_STAFF)
-    ),
+    current_user: User = Depends(require_permission(Permission.STOCK_COUNT_WRITE)),
+    _rl: User = Depends(rate_limit_user("mutation")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -288,7 +289,8 @@ def submit_stock_count(
 @router.get("/discrepancies")
 def list_discrepancies(
     store_id: Optional[UUID] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(Permission.STOCK_COUNT_READ)),
+    _rl: User = Depends(rate_limit_user("read")),
     org: Organization = Depends(get_current_org),
     db: Session = Depends(get_db),
 ):
@@ -309,6 +311,7 @@ def list_discrepancies(
             StockCountItem.discrepancy_type.in_(["shortage", "excess"]),
         )
         .order_by(StockCount.created_at.desc())
+        .limit(200)
     )
     if effective_store_id:
         stmt = stmt.where(StockCount.store_id == effective_store_id)
